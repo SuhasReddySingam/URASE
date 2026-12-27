@@ -75,9 +75,15 @@ with open('/path/to/data/data_with_sample.json', 'r', encoding='utf-8') as f:
 for index, item in enumerate(data):
  
     print(f'generate {index}')
+    mongo_schema = item.get('mongo_schema') or item.get('database', '')
 
     prompt = f"""
-    You are a Schema Linking Expert # Question: {item['question']},\n# Evidence: {item['evidence']},\n# Database: "{item['database']}"
+    You are a MongoDB schema-linking expert.
+    # Question: {item['question']}
+    # Evidence: {item['evidence']}
+    # MongoDB collection and document-field structure: "{mongo_schema}"
+    Select only exact collection and field paths that exist in the supplied structure.
+    Use dot paths for nested document fields and preserve the established final format with selected paths in square brackets.
     """
 
 

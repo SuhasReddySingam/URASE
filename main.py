@@ -6,8 +6,7 @@ from llm import LLM_generation
 import json
 import time
 import logging
-import re
-from po import ParetoOptimal
+from mongo_query import extract_mongo_examples, parse_mongo_query
 # Use local LLM
 # from llm_local import ModelInterface
 
@@ -15,217 +14,94 @@ from po import ParetoOptimal
 # qwen_model = ModelInterface()
 
 generation_prompt = '''
-You are an NL2SQL expert
-I will give you the database structure, the most likely table columns. You can use this information to perform the NL2SQL task.
-Please read and understand the database schema carefully, and generate an executable SQL. The generated SQL is protected by ```sql and ```.
+You translate natural-language questions into MongoDB aggregation queries.
+Use only the supplied collection structure, relevant fields, and examples.
+Return exactly one JSON object with this shape:
+{"collection": "collection_name", "pipeline": [{"$match": {}}]}
+The pipeline must be read-only. Do not use $out, $merge, $where, $function, or $accumulator.
+Do not execute the query, explain it, or include Markdown fences.
 '''
 
 args = main_args()
 DATASET = f"./data_with_sk.json"
-OUTPUT_FILE = "log/predicted.sql"
+OUTPUT_FILE = "log/predicted_mongodb.jsonl"
 SIMILAR_FILE = "retrieval_results.json"
-
-with open(SIMILAR_FILE, 'r', encoding='utf-8') as f:
-    examples = json.load(f)
 
 def load_data(DATASET):
     return pd.read_json(DATASET)
 
-# Spider
-def prompt_maker(question, database, schema_links_pred):   
-    prompt = f"\n### Question:{question}" + f"\n### Database: {database}" + f"\n### Possible schemas:{schema_links_pred}"
-    print(prompt)
-    return prompt
+def _format_context(value):
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, indent=2)
+    return str(value or "")
 
 
-def extract_sql_content(text):
-    """
-    Extract SQL content between ```sql and ``` in text, and remove line breaks.
-    
-    Parameters:
-    text (str): Input text containing SQL code blocks
-    
-    Returns:
-    str: Extracted SQL content with line breaks and leading/trailing whitespace removed,
-         returns empty string if not found
-    """
-    # Find the position of the first ```sql
-    start_index = text.find('```sql')
-    
-    # If ```sql is not found, return empty string
-    if start_index == -1:
-        return ''
-    
-    # From after ```sql, find the ending ``` marker
-    end_index = text.find('```', start_index + 6)
-    
-    # If ending marker is not found, return empty string
-    if end_index == -1:
-        return ''
-    
-    # Extract content between ```sql and ```, remove line breaks and trim whitespace
-    sql_content = text[start_index + 6:end_index].replace('\n', ' ').strip()
-    
-    return sql_content
+def prompt_maker(question, database, schema_links_pred, retrieved_examples):
+    example_text = "\n\n".join(
+        "Question: {question}\nMongoDB query: {query}".format(
+            question=example["question"],
+            query=json.dumps(example["mongo_query"], ensure_ascii=False, indent=2),
+        )
+        for example in retrieved_examples
+    ) or "No MongoDB query examples were retrieved."
 
-def convert_schema_links_to_set(schema_links):
-    """
-    Convert schema_links to set format for ParetoOptimal usage
-    
-    Parameters:
-    schema_links: Schema links in list, string, or other formats
-    
-    Returns:
-    set: Set containing all schema elements
-    """
-    schema_set = set()
-    
-    if isinstance(schema_links, list):
-        for link in schema_links:
-            if isinstance(link, str):
-                # Handle table.column format
-                if '.' in link:
-                    parts = link.split('.')
-                    schema_set.update(parts)
-                else:
-                    schema_set.add(link)
-    elif isinstance(schema_links, str):
-        # If it's a string, try to parse
-        if '.' in schema_links:
-            parts = schema_links.split('.')
-            schema_set.update(parts)
-        else:
-            schema_set.add(schema_links)
-    
-    return schema_set
+    return (
+        f"### User question:\n{question}\n\n"
+        f"### Database and collection structure:\n{_format_context(database)}\n\n"
+        f"### Relevant collections and fields:\n{_format_context(schema_links_pred)}\n\n"
+        f"### Retrieved MongoDB examples:\n{example_text}"
+    )
 
-def extract_example_sqls(top_k_matches):
-    """
-    Extract example SQLs from top_k_matches
-    
-    Parameters:
-    top_k_matches: Data structure containing similar examples
-    
-    Returns:
-    list: List of example SQLs
-    """
-    example_sqls = []
-    
-    if isinstance(top_k_matches, list):
-        for match in top_k_matches:
-            if isinstance(match, dict):
-                # Try different possible key names
-                sql_keys = ['rag_sql']
-                for key in sql_keys:
-                    if key in match:
-                        example_sqls.append(match[key])
-                        break
-            elif isinstance(match, str):
-                example_sqls.append(match)
-    
-    return example_sqls
 
-def generate_and_validate_sql(
-    question, 
+def generate_mongo_query(
+    question,
     database,
-    schema_links, 
-    top_k_matches, 
-    db_id, 
-    max_retries=3, 
-    retry_delay=3
+    schema_links,
+    top_k_matches,
+    max_retries=3,
+    retry_delay=3,
 ):
-    """
-    Generate SQL with retry mechanism for LLM generation and SQL validation using ParetoOptimal.
-    """
-    # Configure logging
     logging.basicConfig(level=logging.INFO)
     logger = logging.getLogger(__name__)
-    
-    # Initialize ParetoOptimal instance
-    po = ParetoOptimal(db_id=db_id)
-    
-    # Convert schema_links to set format
-    schema_set = convert_schema_links_to_set(schema_links)
-    
-    # Extract example SQLs
-    example_sqls = extract_example_sqls(top_k_matches)
-    
-    prompt = prompt_maker(question, database, schema_links) 
+
+    retrieved_examples = extract_mongo_examples(top_k_matches)
+    prompt = prompt_maker(question, database, schema_links, retrieved_examples)
 
     for attempt in range(1, max_retries + 1):
         try:
-            logger.info(f"Attempt {attempt}: Generating SQL...")
-            
-            # Generate SQL candidates
-            # responses = qwen_model.LLM_generation(generation_prompt, prompt,args.n)
-            responses = LLM_generation(generation_prompt, prompt,args.n)
+            logger.info(f"Attempt {attempt}: Generating MongoDB query...")
+            responses = LLM_generation(generation_prompt, prompt, args.n)
+            for response in responses:
+                query = parse_mongo_query(response)
+                if query is not None:
+                    logger.info("Selected a structurally valid MongoDB query")
+                    return query
 
-            candidate_sqls = []
-            
-            # Extract SQL from all responses
-            for i, res in enumerate(responses):
-                sql = extract_sql_content(res)
-                if sql and sql.strip():  # Only add non-empty SQL
-                    candidate_sqls.append(sql.strip())
-            
-            if not candidate_sqls:
-                logger.warning(f"Attempt {attempt}: No valid SQL extracted from responses")
-                if attempt < max_retries:
-                    time.sleep(retry_delay)
-                    continue
-                else:
-                    logger.error("All attempts failed. No valid SQL generated.")
-                    return ""
-            
-            logger.info(f"Attempt {attempt}: Generated {len(candidate_sqls)} SQL candidates")
-            
-            # Use ParetoOptimal to select the best SQL
-            try:
-                final_sql = po.select_final_sql(
-                    candidates=candidate_sqls,
-                    schema_links=schema_set,
-                    examples=example_sqls,
-                    question=question,
-                    selection_strategy="balanced"
-                )
-                
-                if final_sql and final_sql.strip():
-                    logger.info(f"Successfully selected final SQL: {final_sql[:100]}...")
-                    return final_sql
-                else:
-                    logger.warning(f"Attempt {attempt}: ParetoOptimal returned empty SQL")
-                    
-            except Exception as e:
-                logger.error(f"Attempt {attempt}: ParetoOptimal selection failed: {str(e)}")
-                # If ParetoOptimal fails, return the first candidate SQL
-                if candidate_sqls:
-                    logger.info("Falling back to first candidate SQL")
-                    return candidate_sqls[0]
-            
-            if attempt < max_retries:
-                logger.info(f"Attempt {attempt} failed, retrying in {retry_delay} seconds...")
-                time.sleep(retry_delay)
-                
-        except Exception as e:
-            logger.error(f"Attempt {attempt}: Unexpected error: {str(e)}")
-            if attempt < max_retries:
-                time.sleep(retry_delay)
-            else:
-                logger.error("All attempts failed due to unexpected errors.")
-                return ""
-    
-    logger.error("All attempts exhausted. Returning empty string.")
-    return ""
+            logger.warning(f"Attempt {attempt}: No valid MongoDB query returned")
+        except Exception as exc:
+            logger.error(f"Attempt {attempt}: MongoDB generation failed: {exc}")
+
+        if attempt < max_retries:
+            time.sleep(retry_delay)
+
+    logger.error("All attempts exhausted. No valid MongoDB query generated.")
+    return None
+
 
 def file_exists(file_path):
     return os.path.isfile(file_path)
 
+
 if __name__ == '__main__':
     val_df = load_data(DATASET)
+    with open(SIMILAR_FILE, 'r', encoding='utf-8') as f:
+        examples = json.load(f)
+
     print(f"Number of data samples {val_df.shape[0]}")
     RESULT = []
     index = 0
-    
+
+    os.makedirs(os.path.dirname(OUTPUT_FILE), exist_ok=True)
     if file_exists(OUTPUT_FILE):
         with open(OUTPUT_FILE, 'r') as f:
             line_count = sum(1 for line in f)
@@ -238,24 +114,21 @@ if __name__ == '__main__':
             
         print(f"-------------------------------------------index is {index}-------------------------------------------")
         question = row['question']
-        database = row['database']
-        db_id = row['db_id']
-        schema_links = row['schema_links']
-        top_k_matches = examples[index]['top_k_matches']
-        
-        
-        sql = generate_and_validate_sql(question, database, schema_links, top_k_matches, db_id)
-        
-        RESULT.append([question, sql])
-        
-        # Batch save results
+        database = row.get('mongo_schema', row.get('database', ''))
+        schema_links = row.get(
+            'mongo_schema_links',
+            row.get('schema_links', row.get('schema_links_pred', [])),
+        )
+        top_k_matches = examples[index].get('top_k_matches', [])
+
+        mongo_query = generate_mongo_query(question, database, schema_links, top_k_matches)
+        RESULT.append(mongo_query)
+
         if (index + 1) % 5 == 0 or index == len(val_df) - 1:
-            df = pd.DataFrame(RESULT, columns=['NLQ', 'PREDICTED SQL'])
-            results = df['PREDICTED SQL'].tolist()
             with open(OUTPUT_FILE, 'a', encoding='utf-8') as f:
-                for line in results:
-                    f.write(f"{line}\n")
+                for query in RESULT:
+                    f.write(json.dumps(query, ensure_ascii=False, separators=(',', ':')) + '\n')
             RESULT = []
-            
-        print(f"Generated SQL: {sql}")
+
+        print(f"Generated MongoDB query: {mongo_query}")
         print(f"Completed {index + 1}/{len(val_df)} samples")

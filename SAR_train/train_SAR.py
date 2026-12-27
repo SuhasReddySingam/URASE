@@ -358,26 +358,35 @@ class UnifiedDataset(Dataset):
             return [torch.tensor(row, dtype=torch.float32) for row in encoded_array]
         except Exception:
             return [torch.tensor(self.flag_model.encode(text), dtype=torch.float32) for text in texts]
+
+    @staticmethod
+    def _query_text(item):
+        query = item.get('mongo_query', item.get('query', item.get('sql', '')))
+        if isinstance(query, (dict, list)):
+            return json.dumps(query, ensure_ascii=False, sort_keys=True)
+        return str(query)
     
     def _process_schema(self, schema_info, default_embed):
         """Process schema information and generate embeddings"""
-        if not schema_info or 'tables' not in schema_info:
+        if not schema_info or not any(key in schema_info for key in ('collections', 'tables')):
             table_embeds = torch.zeros(self.max_tables, default_embed.shape[0])
             column_embeds = torch.zeros(self.max_tables, self.max_columns, default_embed.shape[0])
             table_mask = torch.zeros(self.max_tables, dtype=torch.bool)
             column_mask = torch.zeros(self.max_tables, self.max_columns, dtype=torch.bool)
             return table_embeds, column_embeds, table_mask, column_mask
         
-        tables = schema_info['tables']
-        table_columns = schema_info.get('columns', {})
+        tables = schema_info.get('collections', schema_info.get('tables', []))
+        table_columns = schema_info.get('fields', schema_info.get('columns', {}))
+        entity_label = 'Collection' if 'collections' in schema_info else 'Table'
+        field_label = 'Field' if 'fields' in schema_info else 'Column'
         table_texts = []
         column_text_groups = []
 
         for table in tables[:self.max_tables]:
-            table_texts.append(f"Table: {table}")
+            table_texts.append(f"{entity_label}: {table}")
             columns = table_columns.get(table, [])
             column_text_groups.append([
-                f"Column: {column} in {table}" for column in columns[:self.max_columns]
+                f"{field_label}: {column} in {table}" for column in columns[:self.max_columns]
             ])
 
         table_embeddings = self._encode_texts(table_texts)
@@ -436,8 +445,8 @@ class UnifiedDataset(Dataset):
         print("Processing Stage 1 dataset...")
         for item in tqdm(data, desc="Encoding Stage 1 data"):
             self.questions.append(item['question'])
-            self.sqls.append(item['query'])
-            self.schemas.append(item.get('schema', {}))
+            self.sqls.append(self._query_text(item))
+            self.schemas.append(item.get('mongo_schema', item.get('schema', {})))
 
         # Stage 1 embeddings are generated lazily in __getitem__ to keep RAM usage low.
 
@@ -482,12 +491,13 @@ class UnifiedDataset(Dataset):
         print("Processing Stage 2 dataset...")
         for item in tqdm(data, desc="Encoding Stage 2 data"):
             self.questions.append(item['question'])
-            self.sqls.append(item['query'])
-            self.schemas.append(item.get('schema', {}))
+            self.sqls.append(self._query_text(item))
+            self.schemas.append(item.get('mongo_schema', item.get('schema', {})))
             self.similar_questions.append([sim_item['question'] for sim_item in item.get('similar', [])])
-            self.similar_sqls.append([sim_item['query'] for sim_item in item.get('similar', [])])
+            self.similar_sqls.append([self._query_text(sim_item) for sim_item in item.get('similar', [])])
             self.similar_schemas.append([
-                sim_item.get('schema', item.get('schema', {})) for sim_item in item.get('similar', [])
+                sim_item.get('mongo_schema', sim_item.get('schema', item.get('mongo_schema', item.get('schema', {}))))
+                for sim_item in item.get('similar', [])
             ])
 
         # Stage 2 embeddings are generated lazily in __getitem__ to keep RAM usage low.

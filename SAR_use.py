@@ -337,7 +337,8 @@ class SARRetrieval:
                  max_tables: int = 10,
                  max_columns: int = 20,
                  device: str = 'cuda',
-                 cache_dir: str = './embedding_cache'):
+                 cache_dir: str = './embedding_cache',
+                 query_key: str = 'mongo_query'):
         """
         Initialize SAR Retrieval System
         
@@ -356,6 +357,7 @@ class SARRetrieval:
         self.max_columns = max_columns
         self.cache_dir = cache_dir
         self.supervised_data_path = supervised_data_path
+        self.query_key = query_key
         
         # Create cache directory if it doesn't exist
         os.makedirs(cache_dir, exist_ok=True)
@@ -418,7 +420,7 @@ class SARRetrieval:
         """Generate cache filename based on data file"""
         file_hash = self._get_file_hash(data_file_path)
         base_name = os.path.splitext(os.path.basename(data_file_path))[0]
-        return f"{base_name}_{file_hash}_embeddings.pkl"
+        return f"{base_name}_{self.query_key}_{file_hash}_embeddings.pkl"
     
     def _save_embeddings_to_cache(self, cache_path: str, embeddings_data: Dict):
         """Save embeddings data to cache file"""
@@ -460,8 +462,10 @@ class SARRetrieval:
             table_masks: [1, max_tables]
             column_masks: [1, max_tables, max_columns]
         """
-        tables = schema['tables']
-        table_columns = schema['columns']
+        tables = schema.get('collections', schema.get('tables', []))
+        table_columns = schema.get('fields', schema.get('columns', {}))
+        entity_label = 'Collection' if 'collections' in schema else 'Table'
+        field_label = 'Field' if 'fields' in schema else 'Column'
         
         table_embed_list = []
         column_embed_list = []
@@ -471,7 +475,7 @@ class SARRetrieval:
         for i, table in enumerate(tables[:self.max_tables]):
             # Encode table
             table_embed = torch.tensor(
-                self.flag_model.encode(f"Table: {table}"), 
+                self.flag_model.encode(f"{entity_label}: {table}"),
                 dtype=torch.float32, 
                 device=self.device
             )
@@ -484,7 +488,7 @@ class SARRetrieval:
             
             for j, column in enumerate(columns[:self.max_columns]):
                 column_embed = torch.tensor(
-                    self.flag_model.encode(f"Column: {column} in {table}"), 
+                    self.flag_model.encode(f"{field_label}: {column} in {table}"),
                     dtype=torch.float32,
                     device=self.device
                 )
@@ -522,7 +526,7 @@ class SARRetrieval:
             # Load from cache
             self.supervised_embeddings = cached_data['embeddings']
             self.supervised_questions = cached_data['questions']
-            self.supervised_sqls = cached_data['sqls']
+            self.supervised_queries = cached_data['queries']
             print(f"Loaded embeddings for {len(self.supervised_embeddings)} supervised samples from cache")
         else:
             # Compute embeddings
@@ -533,9 +537,10 @@ class SARRetrieval:
             embeddings_data = {
                 'embeddings': self.supervised_embeddings,
                 'questions': self.supervised_questions,
-                'sqls': self.supervised_sqls,
+                'queries': self.supervised_queries,
                 'metadata': {
                     'data_file': self.supervised_data_path,
+                    'query_key': self.query_key,
                     'total_samples': len(self.supervised_embeddings),
                     'embed_dim': self.supervised_embeddings.shape[1] if len(self.supervised_embeddings) > 0 else 0
                 }
@@ -546,20 +551,24 @@ class SARRetrieval:
         """Compute embeddings for all supervised data"""
         self.supervised_embeddings = []
         self.supervised_questions = []
-        self.supervised_sqls = []
+        self.supervised_queries = []
         
         with torch.no_grad():
             for item in tqdm(self.supervised_data, desc="Computing supervised embeddings"):
                 question = item['question']
-                sql = item.get('query', item.get('sql', ''))  # Handle different key names
-                schema = item.get('schema', {})
+                query = item.get(self.query_key, '')
+                schema = item.get('mongo_schema', item.get('schema', {}))
+                if not query:
+                    raise ValueError(
+                        f"Supervised example {len(self.supervised_queries)} is missing {self.query_key}"
+                    )
                 
                 # Get final enhanced embedding using SAR
                 enhanced_embed = self.get_enhanced_embedding(question, schema)
                 
                 self.supervised_embeddings.append(enhanced_embed.cpu().numpy())
                 self.supervised_questions.append(question)
-                self.supervised_sqls.append(sql)
+                self.supervised_queries.append(query)
         
         self.supervised_embeddings = np.array(self.supervised_embeddings)
         print(f"Computed embeddings for {len(self.supervised_embeddings)} supervised samples")
@@ -601,7 +610,7 @@ class SARRetrieval:
         if isinstance(schema, dict):
             if not schema:
                 return 1
-            for key in ("tables", "table_names", "table_list"):
+            for key in ("collections", "tables", "collection_names", "table_names", "table_list"):
                 value = schema.get(key)
                 if isinstance(value, (list, tuple, set)) and value:
                     return len(value)
@@ -763,7 +772,7 @@ class SARRetrieval:
         for idx in selected_indices:
             results.append({
                 'rag_text': self.supervised_questions[idx],
-                'rag_sql': self.supervised_sqls[idx],
+                'rag_mongo_query': self.supervised_queries[idx],
                 'similarity': float(similarities[idx])
             })
 
@@ -806,8 +815,8 @@ class SARRetrieval:
         print(f"Processing {len(test_data)} test cases...")
         for item in tqdm(test_data, desc="Processing test cases"):
             test_question = item['question']
-            test_sql = item.get('query', item.get('sql', ''))  # Handle different key names
-            test_schema = item.get('schema', {})
+            test_mongo_query = item.get(self.query_key, '')
+            test_schema = item.get('mongo_schema', item.get('schema', {}))
             
             # Retrieve similar samples
             retrieval_bundle = self.retrieve_similar_samples(
@@ -818,7 +827,7 @@ class SARRetrieval:
             # Format result
             result = {
                 'test_text': test_question,
-                'test_sql': test_sql,
+                'test_mongo_query': test_mongo_query,
                 'top_k_matches': top_k_matches,
                 'retrieval_metadata': retrieval_bundle["metadata"]
             }
@@ -896,6 +905,8 @@ def main():
                        help='Maximum number of columns per table (default: 20)')
     parser.add_argument('--cache_dir', type=str, default='./embedding_cache',
                        help='Directory to store embedding cache files (default: ./embedding_cache)')
+    parser.add_argument('--query_key', type=str, default='mongo_query',
+                       help='MongoDB query field in the supervised data (default: mongo_query)')
     parser.add_argument('--clear_cache', action='store_true',
                        help='Clear all embedding cache before processing')
     parser.add_argument('--list_cache', action='store_true',
@@ -913,7 +924,8 @@ def main():
         max_tables=args.max_tables,
         max_columns=args.max_columns,
         device=args.device,
-        cache_dir=args.cache_dir
+        cache_dir=args.cache_dir,
+        query_key=args.query_key,
     )
     
     # Handle cache operations
@@ -939,7 +951,7 @@ def main():
         print("\nSample result:")
         sample = results[0]
         print(f"Test question: {sample['test_text']}")
-        print(f"Test SQL: {sample['test_sql']}")
+        print(f"Test MongoDB query: {sample['test_mongo_query']}")
         print("Top matches:")
         for i, match in enumerate(sample['top_k_matches'][:3]):
             print(f"  {i+1}. {match['rag_text']} (similarity: {match['similarity']:.4f})")
@@ -951,7 +963,7 @@ def example_usage():
     stage1_model_path = './SAR/models/best_schema_aware_model.pth'
     stage2_model_path = './SAR/models/best_contrastive_model.pth'
     flag_model_path = './plm/embeddingmodel'
-    supervised_data_path = './RAG_Spider_formatdata.json'
+    supervised_data_path = './RAG_MongoDB_formatdata.json'
     test_file_path = './dev_spider.json'
     output_file_path = './retrieval_results.json'
     cache_dir = './embedding_cache'
@@ -963,7 +975,8 @@ def example_usage():
         flag_model_path=flag_model_path,
         supervised_data_path=supervised_data_path,
         device='cuda',
-        cache_dir=cache_dir
+        cache_dir=cache_dir,
+        query_key='mongo_query'
     )
     
     # List current cache files
